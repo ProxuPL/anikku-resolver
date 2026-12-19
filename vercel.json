@@ -1,0 +1,8 @@
+{
+  "functions": {
+    "api/resolve.js": {
+      "maxDuration": 60,
+      "memory": 1024
+    }
+  }
+}
