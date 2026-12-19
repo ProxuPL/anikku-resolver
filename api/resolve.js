@@ -54,19 +54,45 @@ async function resolveBrowser(url) {
     const page = await browser.newPage();
     await page.setUserAgent(BROWSER_UA);
     let found = null;
+    const seen = [];
     page.on('response', (res) => {
-      const ct = res.headers()['content-type'] || '';
       const u = res.url();
-      if (!found && (/\.m3u8(\?|$)|\.mp4(\?|$)/.test(u) || ct.includes('mpegurl') || ct.includes('mp4'))) found = u;
+      seen.push(u);
+      if (found) return;
+      if (/\.m3u8(\?|$)|\.mp4(\?|$)/.test(u)) {
+        found = u;
+        return;
+      }
+      if (/\/api\/videos\/(stream|.*settings|.*details)/.test(u)) {
+        res.text().then((t) => {
+          if (found) return;
+          const m = MEDIA_RE.exec(t);
+          if (m) {
+            found = m[0];
+            return;
+          }
+          try {
+            const j = JSON.parse(t);
+            found = (j.sources || j.urls || []).map((s) => s.url || s).find(Boolean) || j.url || j.file || j.src || null;
+          } catch (_) {
+            /* not json */
+          }
+        }).catch(() => {});
+      }
     });
     await page.goto(url, { waitUntil: 'networkidle2', timeout: 45000 });
+    await page.evaluate(() => {
+      document.querySelectorAll('video').forEach((v) => v.play().catch(() => {}));
+    }).catch(() => {});
+    await page.mouse.click(400, 300).catch(() => {});
+    for (let i = 0; i < 24 && !found; i++) await new Promise((r) => setTimeout(r, 500));
     if (!found) {
       found = await page.evaluate(() => {
         const v = document.querySelector('video');
         return v && (v.currentSrc || v.src) ? v.currentSrc || v.src : null;
       });
     }
-    return found;
+    return { url: found, seen };
   } finally {
     await browser.close();
   }
@@ -76,17 +102,21 @@ export default async function handler(req, res) {
   const url = req.query.url;
   if (!url || !/^https?:\/\//.test(url)) return res.status(400).json({ error: 'missing or bad url' });
   let out = null;
+  let err = null;
   try {
     out = await resolveByHand(url);
-  } catch (_) {
-    /* fall through to browser */
+  } catch (e) {
+    err = `hand: ${e && e.message}`;
   }
+  let seen = null;
   if (!out) {
     try {
-      out = await resolveBrowser(url);
-    } catch (_) {
-      /* give up */
+      const b = await resolveBrowser(url);
+      out = b.url;
+      seen = b.seen;
+    } catch (e) {
+      err = `${err || ''} browser: ${e && e.message}`;
     }
   }
-  res.status(200).json({ url: out || url, embed: url, resolved: Boolean(out) });
+  res.status(200).json({ url: out || url, embed: url, resolved: Boolean(out), err, seen: seen ? seen.slice(-40) : null });
 }
