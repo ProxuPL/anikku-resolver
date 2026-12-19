@@ -6,6 +6,10 @@ const BROWSER_UA =
 
 const MEDIA_RE = /https?:\/\/[^"'\s<>]+?\.(?:m3u8|mp4)[^"'\s<>]*/;
 
+const DESKTOP_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const EKINO_SITEKEY = '0x4AAAAAAAFuHEOflkh2qqPw';
+
 async function fetchText(url, headers = {}) {
   const r = await fetch(url, {
     headers: { 'User-Agent': BROWSER_UA, Accept: '*/*', ...headers },
@@ -52,7 +56,34 @@ async function resolveBrowser(url) {
   });
   try {
     const page = await browser.newPage();
-    await page.setUserAgent(BROWSER_UA);
+    await page.setUserAgent(DESKTOP_UA);
+    await page.setViewport({ width: 1280, height: 800 });
+    // Turnstile api.js woła onload=hCaptchaCallback; strona ekino definiuje go w skrypcie,
+    // który pada na jQuery. Wstrzykujemy własny z ponawianym renderem, żeby widget w ogóle powstał.
+    await page.evaluateOnNewDocument((sitekey) => {
+      window.hCaptchaCallback = function () {
+        const iv = setInterval(() => {
+          try {
+            if (!window.turnstile || !document.getElementById('gcaptcha')) return;
+            clearInterval(iv);
+            window.turnstile.render('#gcaptcha', {
+              sitekey,
+              callback: (token) => {
+                fetch('/watch/verify.php', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                  body: 'verify=' + encodeURIComponent(token),
+                }).then(() => location.reload());
+              },
+            });
+          } catch (e) {}
+        }, 300);
+      };
+      Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+      window.chrome = { runtime: {}, loadTimes: () => ({}), csi: () => ({}) };
+      Object.defineProperty(navigator, 'languages', { get: () => ['pl-PL', 'pl', 'en-US', 'en'] });
+      Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+    }, EKINO_SITEKEY);
     let found = null;
     const seen = [];
     page.on('response', (res) => {
@@ -80,12 +111,23 @@ async function resolveBrowser(url) {
         }).catch(() => {});
       }
     });
-    await page.goto(url, { waitUntil: 'networkidle2', timeout: 45000 });
-    await page.evaluate(() => {
-      document.querySelectorAll('video').forEach((v) => v.play().catch(() => {}));
-    }).catch(() => {});
-    await page.mouse.click(400, 300).catch(() => {});
-    for (let i = 0; i < 24 && !found; i++) await new Promise((r) => setTimeout(r, 500));
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    for (let i = 0; i < 20 && !found; i++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      const f = page.frames().find((fr) => fr.url().includes('challenges.cloudflare.com'));
+      if (f) {
+        await f
+          .evaluate(() => {
+            const el = document.querySelector('input[type="checkbox"]') || document.body;
+            if (el) el.click();
+          })
+          .catch(() => {});
+      }
+      if (!found)
+        await page.evaluate(() => {
+          document.querySelectorAll('video').forEach((v) => v.play().catch(() => {}));
+        }).catch(() => {});
+    }
     if (!found) {
       found = await page.evaluate(() => {
         const v = document.querySelector('video');
